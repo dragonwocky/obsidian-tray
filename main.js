@@ -11,7 +11,6 @@ const LOG_PREFIX = "obsidian-tray",
   LOG_CLEANUP = "cleaning up",
   LOG_SHOWING_WINDOWS = "showing windows",
   LOG_HIDING_WINDOWS = "hiding windows",
-  LOG_WINDOW_CLOSE = "intercepting window close",
   LOG_TRAY_ICON = "creating tray icon",
   LOG_REGISTER_HOTKEY = "registering hotkey",
   LOG_UNREGISTER_HOTKEY = "unregistering hotkey",
@@ -97,27 +96,36 @@ const vaultWindows = new Set(),
     else showWindows();
   };
 
-const onWindowClose = (event) => event.preventDefault(),
-  onWindowUnload = (event) => {
-    log(LOG_WINDOW_CLOSE);
-    getCurrentWindow().hide();
-    event.stopImmediatePropagation();
-    // setting return value manually is more reliable than
-    // via `return false` according to electron
-    event.returnValue = false;
+// the close handler is created inside the main process so that it can cancel the
+// close synchronously: a handler registered from the renderer only runs once the
+// renderer responds, which is too late to prevent the window from closing if it's busy
+const installCloseHandler = require("electron").remote.require("vm")
+    .runInThisContext(`((win, app, enable) => {
+      const key = "__trayCloseHandler", old = win[key];
+      if (old) {
+        win.removeListener("close", old.onClose);
+        app.removeListener("before-quit", old.onQuit);
+        delete win[key];
+      }
+      if (!enable) return;
+      let quitting = false;
+      const onQuit = () => { quitting = true; },
+        onClose = (event) => {
+          if (quitting) return;
+          event.preventDefault();
+          win.hide();
+        };
+      win[key] = { onClose, onQuit };
+      win.on("close", onClose);
+      app.on("before-quit", onQuit);
+      win.once("closed", () => app.removeListener("before-quit", onQuit));
+    })`),
+  onPageHide = () => {
+    unregisterHotkeys();
+    destroyTray();
   },
-  interceptWindowClose = () => {
-    // intercept in renderer
-    window.addEventListener("beforeunload", onWindowUnload, true);
-    // intercept in main: is asynchronously executed when registered
-    // from renderer, so won't prevent close by itself, but counteracts
-    // the 3-second delayed window force close in obsidian.asar/main.js
-    getCurrentWindow().on("close", onWindowClose);
-  },
-  allowWindowClose = () => {
-    getCurrentWindow().removeListener("close", onWindowClose);
-    window.removeEventListener("beforeunload", onWindowUnload, true);
-  };
+  interceptWindowClose = () => installCloseHandler(getCurrentWindow(), app, true),
+  allowWindowClose = () => installCloseHandler(getCurrentWindow(), app, false);
 
 const hideTaskbarIcons = () => {
     getWindows().forEach((win) => win.setSkipTaskbar(true));
@@ -455,6 +463,7 @@ class TrayPlugin extends obsidian.Plugin {
     registerHotkeys();
     setLaunchOnStartup();
     observeWindows();
+    this.registerDomEvent(window, "pagehide", onPageHide);
     if (settings.runInBackground) interceptWindowClose();
     if (settings.hideTaskbarIcon) hideTaskbarIcons();
     if (settings.hideOnLaunch) {
